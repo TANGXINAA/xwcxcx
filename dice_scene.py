@@ -123,6 +123,8 @@ class DiceStage(QWidget):
         self.elapsed = 0.0
         self.started_at = time.monotonic()
         self.timer.start()
+        # 一次摇骰播一整段实录音效，避免按帧重复触发互相打断
+        self.sound.play()
         self.update()
 
     def cancel(self):
@@ -134,7 +136,6 @@ class DiceStage(QWidget):
     def step(self):
         if self.phase == "idle":
             return
-        previous = self.elapsed
         self.elapsed = time.monotonic() - self.started_at
         if self.elapsed >= self.SHAKE + self.REVEAL:
             self.timer.stop()
@@ -147,11 +148,7 @@ class DiceStage(QWidget):
                 cb(self.dice_values)
             return
         if self.elapsed >= self.SHAKE:
-            if self.phase == "shaking":
-                self.sound.play(strong=True)
             self.phase = "revealing"
-        elif int(self.elapsed * 7) != int(previous * 7):
-            self.sound.play()
         self.update()
 
     @staticmethod

@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """下午茶小程序 - 双人对战与三人淘汰赛"""
 
-import io
 from html import escape
 from string import Template
 import json
@@ -9,11 +8,9 @@ import math
 import os
 import random
 import secrets
-import struct
 import sys
 import tempfile
 import time
-import wave
 from datetime import date, datetime
 
 from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer
@@ -29,12 +26,8 @@ from PySide6.QtWidgets import (
 
 import net
 from dice_scene import DEFAULT_SKIN, SKINS, DiceStage, LakePanel, SkinArt, skin_preview
+from dice_sound import DEFAULT_KEY, RANDOM_KEY, SOUND_NAMES, DiceSound, normalize_key
 import rules
-
-try:
-    import winsound
-except ImportError:
-    winsound = None
 
 APP_NAME = "下午茶小程序"
 APP_VER = net.APP_VER
@@ -182,6 +175,11 @@ QPushButton#Primary:disabled { background: $disabled; border-color: $disabled_li
 QPushButton#Primary:disabled:hover { background: $disabled; border-color: $disabled_line; color: $disabled_text; }
 QPushButton#Ghost { background: transparent; border: 1px solid $line; padding: 5px 12px; font-size: 10px; }
 QPushButton#Tiny { background: transparent; border: 1px solid $line; padding: 3px 8px; font-size: 10px; border-radius: 6px; }
+QPushButton#SoundOption { text-align: left; padding: 8px 14px; }
+QPushButton#SoundOption:checked { background: $accent; color: white; border-color: $accent; }
+QPushButton#SoundOption:checked:hover { background: $accent_dark; color: white; }
+QCheckBox#SoundMute { color: $ink; font-size: 13px; }
+QCheckBox#SoundMute:hover { color: $accent; }
 QPushButton#DayBtn { background: transparent; border: 1px solid transparent; padding: 7px 2px; font-size: 11px; border-radius: 8px; }
 QPushButton#DayBtn:hover { background: $disabled; border-color: $line; color: $accent; }
 QPushButton#DaySelected { background: $accent; color: white; border: 1px solid $accent; font-size: 11px; font-weight: 600; padding: 7px 2px; border-radius: 8px; }
@@ -344,7 +342,9 @@ def load_config():
     if not isinstance(skin, str) or skin not in SKINS:
         skin = DEFAULT_SKIN
     return {"names": [n.strip() for n in names], "my_slot": slot, "cpolar_token": token.strip(),
-            "skin": skin, "my_name": own if isinstance(own, str) else ""}
+            "skin": skin, "my_name": own if isinstance(own, str) else "",
+            "dice_sound": normalize_key(cfg.get("dice_sound", DEFAULT_KEY)),
+            "dice_sound_muted": bool(cfg.get("dice_sound_muted", False))}
 
 
 def save_config(cfg):
@@ -472,37 +472,6 @@ def clear_manual_streaks(rec):
     rec["manual_streaks"] = {}
     rec["manual_win_streaks"] = {}
     return rec
-
-
-def make_clack(volume=1.0):
-    sr = 22050
-    n = int(sr * 0.05)
-    buf = bytearray()
-    for k in range(n):
-        env = math.exp(-k / (sr * 0.009))
-        sample = (random.uniform(-1, 1) * 0.65 + math.sin(2 * math.pi * 460 * k / sr) * 0.35) * env * volume
-        buf += struct.pack("<h", int(max(-1.0, min(1.0, sample)) * 18000))
-    w = io.BytesIO()
-    with wave.open(w, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(bytes(buf))
-    return w.getvalue()
-
-
-class SoundBank:
-    def __init__(self):
-        self.clacks = [make_clack(v) for v in (0.45, 0.75, 1.0)]
-
-    def play(self, strong=False):
-        if winsound is None:
-            return
-        try:
-            data = self.clacks[2] if strong else random.choice(self.clacks[:2])
-            winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_ASYNC)
-        except Exception:
-            pass
 
 
 def draw_die(painter, cx, cy, size, value, angle=0.0, shadow=True):
@@ -911,6 +880,61 @@ class SkinDialog(CenteredDialog):
         self.accept()
 
 
+class SoundDialog(CenteredDialog):
+    def __init__(self, parent, sound):
+        super().__init__(parent, "摇骰音效")
+        self.sound = sound
+        self.selected = sound.mode
+        self.muted = sound.muted
+        self.options = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 22)
+        layout.setSpacing(8)
+        title = QLabel("摇骰音效")
+        title.setObjectName("Title")
+        layout.addWidget(title)
+        hint = QLabel("每次摇骰播放一段完整实录骰子声；选「随机」则每次从 6 段里换着播，不会连续重复。")
+        hint.setObjectName("Small")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        rows = [(RANDOM_KEY, "随机（每次摇骰换一段）")] + [
+            (str(i), "%d 号 · %s" % (i, name)) for i, name in enumerate(SOUND_NAMES, 1)
+        ]
+        for key, label in rows:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            opt = QPushButton(label)
+            opt.setObjectName("SoundOption")
+            opt.setCheckable(True)
+            opt.setChecked(key == self.selected)
+            opt.clicked.connect(lambda checked, k=key: self.choose(k))
+            self.options[key] = opt
+            row.addWidget(opt, 1)
+            if key != RANDOM_KEY:
+                preview = QPushButton("▶")
+                preview.setObjectName("Tiny")
+                preview.setFixedWidth(40)
+                preview.clicked.connect(lambda _, k=key: self.sound.preview(int(k)))
+                row.addWidget(preview)
+            layout.addLayout(row)
+        mute = QCheckBox("静音（摇骰时不播放）")
+        mute.setObjectName("SoundMute")
+        mute.setChecked(self.muted)
+        mute.toggled.connect(self.set_muted)
+        layout.addWidget(mute)
+        tip = QLabel("点「▶」可随时试听任意一段，不受静音开关影响。关闭窗口即保存。")
+        tip.setObjectName("Small")
+        layout.addWidget(tip)
+
+    def choose(self, key):
+        self.selected = key
+        for k, btn in self.options.items():
+            btn.setChecked(k == key)
+
+    def set_muted(self, checked):
+        self.muted = checked
+
+
 class CupSwitch(QCheckBox):
     colors = THEMES[DEFAULT_SKIN]
 
@@ -948,7 +972,7 @@ class MainWindow(QWidget):
         self.selected_day = date.today().strftime("%Y-%m-%d")
         self.cal_year = date.today().year
         self.cal_month = date.today().month
-        self.sound = SoundBank()
+        self.sound = DiceSound(self.cfg["dice_sound"], self.cfg["dice_sound_muted"])
 
         self.host = None
         self.guest = None
@@ -1079,12 +1103,15 @@ class MainWindow(QWidget):
         for name, text, action in (
                 ("玩家昵称", "修改名字", self.open_rename),
                 ("连胜与连败", "调整记录", self.open_streak_dialog),
+                ("摇骰音效", self.sound.label(), self.open_sound_dialog),
                 ("房主联机配置", "设置 cpolar 令牌", self.open_token_dialog)):
             row = QHBoxLayout()
             row.addWidget(QLabel(name))
             row.addStretch()
             button = QPushButton(text)
             button.clicked.connect(action)
+            if name == "摇骰音效":
+                self.sound_btn = button
             row.addWidget(button)
             lay.addLayout(row)
         settings.addWidget(card)
@@ -1160,6 +1187,18 @@ class MainWindow(QWidget):
             return
         self.cfg["skin"] = key
         self._apply_skin(art)
+
+    def open_sound_dialog(self):
+        dlg = SoundDialog(self, self.sound)
+        dlg.exec()
+        key, muted = dlg.selected, dlg.muted
+        dlg.deleteLater()
+        self.sound.set_mode(key)
+        self.sound.muted = muted
+        save_config(dict(self.cfg, dice_sound=key, dice_sound_muted=muted))
+        self.cfg["dice_sound"] = key
+        self.cfg["dice_sound_muted"] = muted
+        self.sound_btn.setText(self.sound.label())
 
     def _apply_skin(self, art):
         self.skin = art
