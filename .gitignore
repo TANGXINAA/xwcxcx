@@ -1,0 +1,26 @@
+# 本机配置、联机令牌与玩家记录
+/data/
+cpolar.yml
+config.json
+records.json
+.env
+.env.*
+
+# 本地程序、打包产物和预览
+*.exe
+/build/
+/dist/
+/旧版备份/
+/界面预览/
+
+# Python 环境和缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
