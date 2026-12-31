@@ -17,7 +17,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-APP_VER = "14"
+APP_VER = "15"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_LEN = 8
 HEADER = struct.Struct(">I")

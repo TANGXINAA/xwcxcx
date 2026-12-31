@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """下午茶小程序 - 规则引擎与赛制（第五版定稿：1 点双轨数量增减）
 
-出牌顺序：开局前由房主确认三人顺序，之后所有轮转都按这个顺序。
+出牌顺序：每把各摇一颗，大点先喊，同点随机排序。
 叫法（1 点双轨）：
   三人阶段：每人 5 个骰子（共 15），起手最少「4 个 2~6」，1 当万能；
   单挑阶段：每人 5 个骰子（共 10），起手最少「3 个 2~6」，1 当万能；
@@ -273,6 +273,7 @@ def new_game(order=None, best_of=0, host_slot=0):
         "active": list(o),
         "order": list(o),
         "order_set": order is not None,
+        "order_rolls": {},
         "phase": "series" if best_of else "three",
         "outcome": None,
         "round_no": 0,
@@ -280,8 +281,20 @@ def new_game(order=None, best_of=0, host_slot=0):
     }
 
 
+def roll_order(state, slot):
+    """由房主端生成公开点数，每个座位每把仅一次。同点随机打破平局。"""
+    rolls = state["order_rolls"]
+    if state["order_set"] or slot not in state["order"] or slot in rolls:
+        return False
+    rolls[slot] = roll_dice(1)[0]
+    if len(rolls) == len(state["order"]):
+        order = list(state["order"])
+        secrets.SystemRandom().shuffle(order)
+        set_order(state, sorted(order, key=rolls.get, reverse=True))
+    return True
+
+
 def set_order(state, order):
-    """房主开局前确认顺序。"""
     o = normal_order(order, state["order"])
     if o is None:
         return False
@@ -319,9 +332,9 @@ def set_scores(state, new_scores):
         if target in vals.values():
             finish_series(state, max(vals, key=vals.get))
         return True, ""
-    if any(v < 0 or v > LOSE_LIMIT for v in vals.values()):
-        return False, "每个人的比分需在 0~%d 之间" % LOSE_LIMIT
     active = [s for s in (state.get("active") or list(ALL_SLOTS)) if s in ALL_SLOTS]
+    if any(not 0 <= vals[s] <= LOSE_LIMIT for s in active):
+        return False, "在场玩家的比分需在 0~%d 之间" % LOSE_LIMIT
     if state.get("phase") != "done":
         over = [s for s in active if vals[s] >= LOSE_LIMIT]
         if len(over) > 1:
@@ -343,7 +356,7 @@ def set_scores(state, new_scores):
             state["turn_slot"] = None
         for s in ALL_SLOTS:
             if s not in active:
-                vals[s] = LOSE_LIMIT
+                vals[s] = state["scores"][s]  # 双开可能从 4 分直接到 6 分
     state["scores"] = vals
     if state["phase"] != "done":
         state["turn_slot"] = effective_turn(state)
@@ -416,12 +429,23 @@ def apply_call(state, call, slot):
     return state
 
 
-def settle_round(state, call, all_dice, opener_slot):
-    """结算一小局：判定输家、加分、处理先手与淘汰。
+def open_modes(state, history, slot):
+    """跳开跨过当前行动者，只开最新一手。双开按叫骰先后取最近两手。"""
+    if not history or slot not in state["active"] or state["phase"] == "done":
+        return ()
+    caller = history[-1]["slot"]
+    turn = effective_turn(state)
+    if caller == slot or caller not in state["active"] or next_in_order(state, caller) != turn:
+        return ()
+    if turn != slot:
+        return ("jump",) if len(state["active"]) == 3 else ()
+    if (len(state["active"]) == 3 and len(history) >= 2
+            and {history[-2]["slot"], caller, slot} == set(state["active"])):
+        return ("normal", "double")
+    return ("normal",)
 
-    call 为含 count/face/caller_slot 的字典。
-    返回 (verify_dict, event)，event 为 None / "eliminated" / "game_over"。
-    """
+
+def judge_call(call, all_dice, opener_slot):
     v = verify_call(call, all_dice)
     straights = v.get("straights") or []
     caller = call["caller_slot"]
@@ -436,14 +460,29 @@ def settle_round(state, call, all_dice, opener_slot):
     v["opener_slot"] = opener_slot
     v["caller_slot"] = caller
     v["loser_slot"] = loser
+    v["call"] = dict(call)
+    return v
+
+
+def settle_round(state, call, all_dice, opener_slot, previous=None):
+    """按叫骰先后独立判定，两手共用一次亮牌和一个局号。"""
+    calls = [previous, call] if previous else [call]
+    checks = [judge_call(c, all_dice, opener_slot) for c in calls]
+    v = dict(checks[-1])
+    if previous:
+        v["checks"] = checks
+        v["summary"] = "双开，分别计分"
+        # 两手可能适用不同的万能规则，牌型按各手展示。
+        v.update(straights=[], baozis=[], baozi_faces={}, straight_duel=False)
     v["dice"] = {str(k): list(val) for k, val in all_dice.items()}
     v["scores_before"] = {str(k): val for k, val in state["scores"].items()}
 
-    scoring = loser
-    if state.get("best_of"):
-        scoring = next(s for s in state["active"] if s != loser)
-        v["winner_slot"] = scoring
-    state["scores"][scoring] += 1
+    for check in checks:
+        scoring = check["loser_slot"]
+        if state.get("best_of"):
+            scoring = next(s for s in state["active"] if s != scoring)
+            v["winner_slot"] = scoring
+        state["scores"][scoring] += 1
     v["scores_after"] = {str(k): val for k, val in state["scores"].items()}
     state["round_no"] += 1
     state["verify"] = v
@@ -451,13 +490,19 @@ def settle_round(state, call, all_dice, opener_slot):
     state["caller_slot"] = call["caller_slot"]
 
     event = None
+    loser = v["loser_slot"]
     if state.get("best_of"):
         if state["scores"][scoring] >= state["best_of"] // 2 + 1:
             finish_series(state, scoring)
             v["next_first"] = None
             return v, "game_over"
         state["turn_slot"] = v["next_first"] = loser
-    elif state["scores"][loser] >= LOSE_LIMIT:
+        return v, None
+    # 同一人可连输两分，但只能淘汰一次。两人同时到线按叫骰先后确定名次。
+    eliminated = list(dict.fromkeys(c["loser_slot"] for c in checks
+                                    if state["scores"][c["loser_slot"]] >= LOSE_LIMIT))
+    for loser in eliminated:
+        v["loser_slot"] = loser
         active = state["active"]
         if len(active) == 3:
             state["outcome"] = {"first_lose": loser}
@@ -475,7 +520,7 @@ def settle_round(state, call, all_dice, opener_slot):
             state["turn_slot"] = None
             v["next_first"] = None
             event = "game_over"
-    else:
+    if not eliminated:
         # 每一局从上一局输的人先喊
         state["turn_slot"] = loser
         v["next_first"] = loser
