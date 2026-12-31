@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """下午茶小程序 - 双人对战与三人淘汰赛"""
 
-import io
 from html import escape
 from string import Template
 import json
@@ -9,11 +8,9 @@ import math
 import os
 import random
 import secrets
-import struct
 import sys
 import tempfile
 import time
-import wave
 from datetime import date, datetime
 
 from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QTimer
@@ -24,17 +21,13 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QGraphicsDropShadowEffect,
-    QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
 import net
 from dice_scene import DEFAULT_SKIN, SKINS, DiceStage, LakePanel, SkinArt, skin_preview
+from dice_sound import DEFAULT_KEY, RANDOM_KEY, SOUND_NAMES, DiceSound, normalize_key
 import rules
-
-try:
-    import winsound
-except ImportError:
-    winsound = None
 
 APP_NAME = "下午茶小程序"
 APP_VER = net.APP_VER
@@ -163,8 +156,6 @@ QPushButton#RoundBox:hover { background: $tint; border-color: $accent; color: $a
 QPushButton#RoundBoxLast { background: $tint; border: 1px solid $turn_edge; border-radius: 10px; }
 QPushButton#RoundBoxSel { background: $tint_hover; border: 2px solid $accent; border-radius: 10px; color: $accent; font-weight: 600; }
 QPushButton#RoundBoxLive { background: $success_bg; border: 1px dashed $tint_line; border-radius: 10px; color: $secondary; }
-QPushButton#OrderBtn { background: $tint; border: 1px solid #FFCF76; color: #714F12; font-size: 10px; font-weight: 600; padding: 5px 11px; }
-QPushButton#OrderBtn:hover { background: $tint_hover; border-color: $accent; color: $accent; }
 QTextBrowser#CallSteps { background: $panel; border: 1px solid $line; border-radius: 8px; font-size: 11px; padding: 6px; }
 QLabel#StreakName { font-size: 12px; font-weight: 600; color: $ink; }
 QLabel#StreakVal { font-size: 11px; color: $muted; }
@@ -182,6 +173,11 @@ QPushButton#Primary:disabled { background: $disabled; border-color: $disabled_li
 QPushButton#Primary:disabled:hover { background: $disabled; border-color: $disabled_line; color: $disabled_text; }
 QPushButton#Ghost { background: transparent; border: 1px solid $line; padding: 5px 12px; font-size: 10px; }
 QPushButton#Tiny { background: transparent; border: 1px solid $line; padding: 3px 8px; font-size: 10px; border-radius: 6px; }
+QPushButton#SoundOption { text-align: left; padding: 8px 14px; }
+QPushButton#SoundOption:checked { background: $accent; color: white; border-color: $accent; }
+QPushButton#SoundOption:checked:hover { background: $accent_dark; color: white; }
+QCheckBox#SoundMute { color: $ink; font-size: 13px; }
+QCheckBox#SoundMute:hover { color: $accent; }
 QPushButton#DayBtn { background: transparent; border: 1px solid transparent; padding: 7px 2px; font-size: 11px; border-radius: 8px; }
 QPushButton#DayBtn:hover { background: $disabled; border-color: $line; color: $accent; }
 QPushButton#DaySelected { background: $accent; color: white; border: 1px solid $accent; font-size: 11px; font-weight: 600; padding: 7px 2px; border-radius: 8px; }
@@ -263,8 +259,6 @@ QLabel#Waiting { color: $muted; font-size: 12px; }
 QLabel#StageNote { color: $stage_text; font-size: 12px; }
 QLabel#Caption { color: $stage_text; font-size: 14px; }
 QLabel#LobbyHint { color: $muted; font-size: 14px; }
-QPushButton#OrderBtn { background: $tint; border: none; font-size: 13px; color: $accent; padding: 7px 12px; }
-QPushButton#OrderBtn:disabled { color: $disabled_text; background: $disabled; }
 QPushButton#Danger { color: #B03755; background: #FFF2F5; border: 1px solid #FADAE1; }
 QPushButton#Danger:hover { background: #FFE2EA; }
 
@@ -344,7 +338,9 @@ def load_config():
     if not isinstance(skin, str) or skin not in SKINS:
         skin = DEFAULT_SKIN
     return {"names": [n.strip() for n in names], "my_slot": slot, "cpolar_token": token.strip(),
-            "skin": skin, "my_name": own if isinstance(own, str) else ""}
+            "skin": skin, "my_name": own if isinstance(own, str) else "",
+            "dice_sound": normalize_key(cfg.get("dice_sound", DEFAULT_KEY)),
+            "dice_sound_muted": bool(cfg.get("dice_sound_muted", False))}
 
 
 def save_config(cfg):
@@ -387,6 +383,9 @@ def outcome_text(outcome, names):
 
 
 def score_change(result, names):
+    if result.get("checks"):
+        losers = [c["loser_slot"] for c in result["checks"]]
+        return "、".join("%s +%d 分" % (names[s], losers.count(s)) for s in dict.fromkeys(losers))
     if result.get("winner_slot") is not None:
         return "%s 赢得本局" % names[result["winner_slot"]]
     return "%s +1 分" % names[result["loser_slot"]]
@@ -472,37 +471,6 @@ def clear_manual_streaks(rec):
     rec["manual_streaks"] = {}
     rec["manual_win_streaks"] = {}
     return rec
-
-
-def make_clack(volume=1.0):
-    sr = 22050
-    n = int(sr * 0.05)
-    buf = bytearray()
-    for k in range(n):
-        env = math.exp(-k / (sr * 0.009))
-        sample = (random.uniform(-1, 1) * 0.65 + math.sin(2 * math.pi * 460 * k / sr) * 0.35) * env * volume
-        buf += struct.pack("<h", int(max(-1.0, min(1.0, sample)) * 18000))
-    w = io.BytesIO()
-    with wave.open(w, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(bytes(buf))
-    return w.getvalue()
-
-
-class SoundBank:
-    def __init__(self):
-        self.clacks = [make_clack(v) for v in (0.45, 0.75, 1.0)]
-
-    def play(self, strong=False):
-        if winsound is None:
-            return
-        try:
-            data = self.clacks[2] if strong else random.choice(self.clacks[:2])
-            winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_ASYNC)
-        except Exception:
-            pass
 
 
 def draw_die(painter, cx, cy, size, value, angle=0.0, shadow=True):
@@ -748,8 +716,8 @@ class RoundDetailPanel(QFrame):
         opener = entry.get("opener_slot")
         opener_name = names[opener] if isinstance(opener, int) and 0 <= opener < 3 else "?"
         fc = entry.get("final_call") or {}
-        self.info.setText("开骰：%s　·　最终叫法：%s" % (
-            opener_name, rules.call_text(fc) if fc else "—"))
+        self.info.setText("%s · %s" % (opener_name, entry["summary"]) if entry.get("checks") else
+                          "开骰：%s　·　最终叫法：%s" % (opener_name, rules.call_text(fc) if fc else "—"))
 
         lines = []
         for i, c in enumerate(entry.get("calls", []), 1):
@@ -911,6 +879,61 @@ class SkinDialog(CenteredDialog):
         self.accept()
 
 
+class SoundDialog(CenteredDialog):
+    def __init__(self, parent, sound):
+        super().__init__(parent, "摇骰音效")
+        self.sound = sound
+        self.selected = sound.mode
+        self.muted = sound.muted
+        self.options = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 22)
+        layout.setSpacing(8)
+        title = QLabel("摇骰音效")
+        title.setObjectName("Title")
+        layout.addWidget(title)
+        hint = QLabel("每次摇骰播放一段完整实录骰子声；选「随机」则每次从 6 段里换着播，不会连续重复。")
+        hint.setObjectName("Small")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        rows = [(RANDOM_KEY, "随机（每次摇骰换一段）")] + [
+            (str(i), "%d 号 · %s" % (i, name)) for i, name in enumerate(SOUND_NAMES, 1)
+        ]
+        for key, label in rows:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            opt = QPushButton(label)
+            opt.setObjectName("SoundOption")
+            opt.setCheckable(True)
+            opt.setChecked(key == self.selected)
+            opt.clicked.connect(lambda checked, k=key: self.choose(k))
+            self.options[key] = opt
+            row.addWidget(opt, 1)
+            if key != RANDOM_KEY:
+                preview = QPushButton("▶")
+                preview.setObjectName("Tiny")
+                preview.setFixedWidth(40)
+                preview.clicked.connect(lambda _, k=key: self.sound.preview(int(k)))
+                row.addWidget(preview)
+            layout.addLayout(row)
+        mute = QCheckBox("静音（摇骰时不播放）")
+        mute.setObjectName("SoundMute")
+        mute.setChecked(self.muted)
+        mute.toggled.connect(self.set_muted)
+        layout.addWidget(mute)
+        tip = QLabel("点「▶」可随时试听任意一段，不受静音开关影响。关闭窗口即保存。")
+        tip.setObjectName("Small")
+        layout.addWidget(tip)
+
+    def choose(self, key):
+        self.selected = key
+        for k, btn in self.options.items():
+            btn.setChecked(k == key)
+
+    def set_muted(self, checked):
+        self.muted = checked
+
+
 class CupSwitch(QCheckBox):
     colors = THEMES[DEFAULT_SKIN]
 
@@ -948,7 +971,7 @@ class MainWindow(QWidget):
         self.selected_day = date.today().strftime("%Y-%m-%d")
         self.cal_year = date.today().year
         self.cal_month = date.today().month
-        self.sound = SoundBank()
+        self.sound = DiceSound(self.cfg["dice_sound"], self.cfg["dice_sound_muted"])
 
         self.host = None
         self.guest = None
@@ -970,6 +993,7 @@ class MainWindow(QWidget):
         self._last_reveal_at = 0.0
         self.round_id = 0
         self._last_round_id = -1
+        self._order_seen = False
         self._reveal_started_at = 0.0
         self._reveal_nudge_at = 0.0
         self._reveal_warn = ""
@@ -1079,12 +1103,15 @@ class MainWindow(QWidget):
         for name, text, action in (
                 ("玩家昵称", "修改名字", self.open_rename),
                 ("连胜与连败", "调整记录", self.open_streak_dialog),
+                ("摇骰音效", self.sound.label(), self.open_sound_dialog),
                 ("房主联机配置", "设置 cpolar 令牌", self.open_token_dialog)):
             row = QHBoxLayout()
             row.addWidget(QLabel(name))
             row.addStretch()
             button = QPushButton(text)
             button.clicked.connect(action)
+            if name == "摇骰音效":
+                self.sound_btn = button
             row.addWidget(button)
             lay.addLayout(row)
         settings.addWidget(card)
@@ -1161,6 +1188,18 @@ class MainWindow(QWidget):
         self.cfg["skin"] = key
         self._apply_skin(art)
 
+    def open_sound_dialog(self):
+        dlg = SoundDialog(self, self.sound)
+        dlg.exec()
+        key, muted = dlg.selected, dlg.muted
+        dlg.deleteLater()
+        self.sound.set_mode(key)
+        self.sound.muted = muted
+        save_config(dict(self.cfg, dice_sound=key, dice_sound_muted=muted))
+        self.cfg["dice_sound"] = key
+        self.cfg["dice_sound_muted"] = muted
+        self.sound_btn.setText(self.sound.label())
+
     def _apply_skin(self, art):
         self.skin = art
         for widget in (self.lobby_panel, self.table_panel, self.demo_stage, self.dice_stage):
@@ -1234,9 +1273,7 @@ class MainWindow(QWidget):
         self.btn_join = QPushButton("加入房间")
         self.btn_join.setObjectName("Join")
         self.btn_join.clicked.connect(self.join_room)
-        self.btn_order = QPushButton("确认顺序")
-        self.btn_order.setObjectName("OrderBtn")
-        self.btn_order.clicked.connect(self.open_order_dialog)
+
         self.btn_scores = QPushButton("设置比分")
         self.btn_scores.setObjectName("Join")
         self.btn_scores.clicked.connect(self.open_scores_dialog)
@@ -1245,14 +1282,14 @@ class MainWindow(QWidget):
         self.btn_close_room = QPushButton("关闭房间")
         self.btn_close_room.setObjectName("Danger")
         self.btn_close_room.clicked.connect(self.close_room)
-        row.addWidget(self.btn_order)
+
         row.addWidget(self.btn_copy_invite)
         lay.addLayout(row)
 
         self.claim_label = QLabel("")
         self.claim_label.setObjectName("Small")
 
-        self.turn_banner = QLabel("等待房主确认顺序")
+        self.turn_banner = QLabel("请每人摇骰一次定顺序")
         self.turn_banner.setObjectName("TurnBanner")
         self.turn_banner.setAlignment(Qt.AlignCenter)
 
@@ -1393,9 +1430,17 @@ class MainWindow(QWidget):
         self.btn_open = QPushButton("开骰")
         self.btn_open.setObjectName("Open")
         self.btn_open.setMinimumHeight(40)
-        self.btn_open.clicked.connect(self.open_dice)
+        self.btn_open.clicked.connect(lambda: self.open_dice())
+        self.btn_jump = QPushButton("跳开")
+        self.btn_double = QPushButton("双开")
+        for button, mode in ((self.btn_jump, "jump"), (self.btn_double, "double")):
+            button.setMinimumHeight(40)
+            button.setObjectName("Open")
+            button.clicked.connect(lambda checked=False, m=mode: self.open_dice(m))
         row.addWidget(self.btn_call)
         row.addWidget(self.btn_open)
+        row.addWidget(self.btn_jump)
+        row.addWidget(self.btn_double)
         lay.addLayout(row)
         self.verify_label = QLabel("")
         self.verify_label.setObjectName("Small")
@@ -1611,7 +1656,12 @@ class MainWindow(QWidget):
             CenteredDialog.message(self, "尚未连接", "请先创建房间或加入房主房间。")
             return
         if not self.game.get("order_set"):
-            CenteredDialog.message(self, "等待房主定顺序", "开局前请由房主点「确认顺序」。")
+            if self.my_slot not in self.game["order_rolls"]:
+                self.sound.play()
+                if self.host:
+                    self._roll_order(self.my_slot)
+                else:
+                    self.guest.send({"t": "order_roll", "round_id": self.round_id})
             return
         if self.my_slot not in self.game["active"]:
             CenteredDialog.message(self, "已淘汰", "你已先输淘汰，正在等另外两人单挑。")
@@ -1727,6 +1777,7 @@ class MainWindow(QWidget):
         self.invite_text = ""
         self.claimed = set()
         self.game = rules.new_game(best_of=best_of, host_slot=self.my_slot)
+        self._order_seen = False
         self.round = rules.new_round(self.game)
         self.round_id += 1
         self.round_log = []
@@ -1841,6 +1892,7 @@ class MainWindow(QWidget):
         self._version_warn = False
         self.claimed = set()
         self._last_round_id = -1
+        self._order_seen = False
         self.guest = net.RoomGuest()
         self.guest.connected_to_host.connect(self.on_guest_connected)
         self.guest.slot_assigned.connect(self.on_slot_assigned)
@@ -1969,7 +2021,7 @@ class MainWindow(QWidget):
             else:
                 self._reject_peer(slot, reason)
             return False
-        joining = slot not in self.claimed
+
         self.names[slot] = name
         self.claimed.add(slot)
         self.cfg["names"] = list(self.names)
@@ -1978,95 +2030,29 @@ class MainWindow(QWidget):
         save_config(self.cfg)
         self.send_sync()
         self.refresh_all()
-        if joining and self.claimed == set(self.game["order"]) and not self.game.get("order_set"):
-            QTimer.singleShot(300, self._prompt_order)
         return True
 
-    def _prompt_order(self):
-        if self.host and self.claimed == set(self.game["order"]) and not self.game.get("order_set"):
-            self.open_order_dialog()
-
-    def open_order_dialog(self, for_new_game=False):
-        """开局前由房主确认出牌顺序。"""
-        if self.host is None:
-            CenteredDialog.message(self, "只有房主能定顺序", "房主创建房间后确认顺序，舍友等同步即可。")
-            return
-        if not set(self.game["order"]) <= self.claimed:
-            CenteredDialog.message(self, "等人到齐再定顺序", "等所有玩家都输入昵称后再确认顺序。")
-            return
-        if for_new_game:
-            if self.game["phase"] != "done":
-                return
-        elif self.game["round_no"] > 0 or self.game["phase"] not in ("three", "series") or self.round["current_call"]:
-            CenteredDialog.message(self, "本把已开始", "本把顺序已定；等这把打完，点「开始新的一把」可重新确认。")
-            return
-        dlg = CenteredDialog(self, "确认出牌顺序")
-        dlg.setMinimumWidth(380)
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
-        title = QLabel("谁来先喊，由房主定")
-        title.setObjectName("CardTitle")
-        lay.addWidget(title)
-        note = QLabel("每局结束后，输家先喊。" if self.game.get("best_of") else
-                      "开局前确认一次；之后每局从上一局输的人先喊，淘汰后从被淘汰者顺序后面的人先喊。")
-        note.setObjectName("Small")
-        note.setWordWrap(True)
-        lay.addWidget(note)
-
-        cur = list(self.game["order"])
-        combos, prev = [], list(range(len(cur)))
-        for pos in range(len(cur)):
-            row = QHBoxLayout()
-            lb = QLabel("第 %d 个喊" % (pos + 1))
-            lb.setFixedWidth(68)
-            cb = QComboBox()
-            for s in cur:
-                cb.addItem(self.names[s], s)
-            cb.setCurrentIndex(pos)
-
-            def make_handler(p):
-                def handler(new_idx):
-                    now = [c.currentIndex() for c in combos]
-                    dup = [i for i in range(len(cur)) if i != p and now[i] == new_idx]
-                    if dup:
-                        combos[dup[0]].blockSignals(True)
-                        combos[dup[0]].setCurrentIndex(prev[p])
-                        combos[dup[0]].blockSignals(False)
-                        prev[dup[0]] = prev[p]
-                    prev[p] = new_idx
-                return handler
-
-            cb.currentIndexChanged.connect(make_handler(pos))
-            row.addWidget(lb)
-            row.addWidget(cb, 1)
-            lay.addLayout(row)
-            combos.append(cb)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        b_cancel = QPushButton("取消")
-        b_cancel.clicked.connect(dlg.reject)
-        b_ok = QPushButton("确认顺序")
-        b_ok.setObjectName("Primary")
-        b_ok.clicked.connect(dlg.accept)
-        btn_row.addWidget(b_cancel)
-        btn_row.addWidget(b_ok)
-        lay.addLayout(btn_row)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        new_order = [c.currentData() for c in combos]
-        if not self.host or not set(cur) <= self.claimed or rules.normal_order(new_order, cur) is None:
-            return
-        if for_new_game:
-            self._apply_new_game(new_order)
-        else:
-            if not rules.set_order(self.game, new_order):
-                return
+    def _roll_order(self, slot):
+        if set(self.game["order"]) <= self.claimed and rules.roll_order(self.game, slot):
             self.round["turn_slot"] = self.game["turn_slot"]
-            self.call_log = []
-        self.send_sync()
-        self.refresh_all()
+            self.send_sync()
+            self.refresh_all()
+        else:
+            self.send_sync()
+
+    def _show_order(self):
+        rolls = self.game["order_rolls"]
+        if not rolls or not self.game["order_set"] or self.game["round_no"] or self._order_seen:
+            return
+        self._order_seen = True
+        seq = " → ".join("%s（%d点）" % (self.names[s], rolls[s]) for s in self.game["order"])
+        box = QMessageBox(self)
+        box.setWindowTitle("确认出牌顺序")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(seq + "\n大点先喊，同点随机排序。请重新摇骰开始第一局。")
+        box.addButton("确认", QMessageBox.AcceptRole)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.open()
 
     def open_scores_dialog(self):
         """房主手动修正每个人的比分（中途有人退出/异常时校准）。"""
@@ -2102,7 +2088,7 @@ class MainWindow(QWidget):
             lb = QLabel("%s%s" % (self.names[s], tag))
             lb.setFixedWidth(130)
             sp = QSpinBox()
-            sp.setRange(0, limit)
+            sp.setRange(0, max(limit, self.game["scores"][s]))
             sp.setValue(int(self.game["scores"].get(s, 0)))
             if s not in self.game["active"]:
                 sp.setEnabled(False)
@@ -2258,6 +2244,9 @@ class MainWindow(QWidget):
                 # JSON 会把字典键转成字符串，统一归一成 int，否则客户端分数永远读不到
                 game = dict(game)
                 game["scores"] = {int(k): val for k, val in game["scores"].items() if str(k).isdigit()}
+                game["order_rolls"] = {int(k): v for k, v in game.get("order_rolls", {}).items()}
+                if not game.get("order_set"):
+                    self._order_seen = False
                 for key in ("order", "active"):
                     if isinstance(game.get(key), list):
                         game[key] = [int(x) for x in game[key] if str(x).isdigit()]
@@ -2311,11 +2300,18 @@ class MainWindow(QWidget):
             self.guest.send(obj)
 
     def _can_act(self, slot):
+        return self._ready_to_act(slot) and self.cur_turn() == slot
+
+    def _open_modes(self, slot):
+        if not self._ready_to_act(slot):
+            return ()
+        return rules.open_modes(self.game, self.round.get("call_history", []), slot)
+
+    def _ready_to_act(self, slot):
         return (bool(self.game.get("order_set"))
                 and self.is_online() and set(self.game["active"]) <= self.claimed
                 and self._all_committed()
                 and self.cur_turn() is not None
-                and self.cur_turn() == slot
                 and slot in self.game["active"]
                 and self.round["verify"] is None
                 and not self.round["awaiting_reveal"])
@@ -2336,10 +2332,15 @@ class MainWindow(QWidget):
             return
         if "app_ver" in obj and str(obj["app_ver"]) != APP_VER:
             self._version_warn = True
-        if t == "commit":
+        if t == "order_roll":
+            if obj.get("round_id") == self.round_id:
+                self._roll_order(slot)
+            else:
+                self.send_sync()
+        elif t == "commit":
             commit = obj.get("commit")
             old_commit = self.round["commits"].get(slot)
-            if (slot in active and slot in self.claimed and not self.round["awaiting_reveal"]
+            if (self.game["order_set"] and slot in active and slot in self.claimed and not self.round["awaiting_reveal"]
                     and self.round["verify"] is None and obj.get("round_id") == self.round_id
                     and self.game["phase"] != "done"
                     and isinstance(commit, str) and len(commit) == 64
@@ -2364,8 +2365,10 @@ class MainWindow(QWidget):
                 who = self.names[self.cur_turn()] if self.cur_turn() is not None else "—"
                 self._reject_peer(slot, "轮次或叫法已变化：现在轮到 %s，请按最新状态喊" % who)
         elif t == "open":
-            if (self._can_act(slot) and self.round["current_call"] and self._all_committed()):
-                self._begin_reveal(slot)
+            mode = obj.get("mode")
+            if (mode in self._open_modes(slot) and obj.get("round_id") == self.round_id
+                    and obj.get("step") == len(self.round["call_history"])):
+                self._begin_reveal(slot, mode)
                 self.send_sync()
                 self.refresh_all()
             else:
@@ -2378,7 +2381,7 @@ class MainWindow(QWidget):
             self._confirm_next(slot, obj.get("round_id"))
         elif t == "new_game":
             if self.game["phase"] == "done":
-                self._reject_peer(slot, "请房主确认顺序后开始新的一把")
+                self._reject_peer(slot, "请房主开始新的一把")
         elif t == "chat":
             msg = obj.get("msg")
             if isinstance(msg, dict) and isinstance(msg.get("text"), str) and msg["text"].strip():
@@ -2417,7 +2420,8 @@ class MainWindow(QWidget):
         })
         self.call_log.append("%s 喊 %s" % (self.names[slot], rules.call_text({"count": call[0], "face": call[1]})))
 
-    def _begin_reveal(self, opener_slot):
+    def _begin_reveal(self, opener_slot, mode="normal"):
+        self.round["open_mode"] = mode
         # 房主自洽：若本地骰子与承诺不一致，先修正自己的承诺，避免房主自己一直亮不了牌
         if (self.host is not None and self.my_dice is not None and self.my_salt is not None
                 and not rules.verify_commit(self.round["commits"].get(self.my_slot),
@@ -2482,7 +2486,19 @@ class MainWindow(QWidget):
         call = dict(r["current_call"])
         call["caller_slot"] = r["caller_slot"]
         phase_before = self.game["phase"]
-        v, event = rules.settle_round(self.game, call, all_dice, r["opener_slot"])
+        mode = r.get("open_mode", "normal")
+        previous = None
+        if mode == "double":
+            previous = dict(r["call_history"][-2])
+            previous["caller_slot"] = previous.pop("slot")
+        v, event = rules.settle_round(self.game, call, all_dice, r["opener_slot"], previous)
+        if previous:
+            v["detail"] = "\n".join(
+                "%s 喊 %s · %s · %s，%s +1 分" % (
+                    self.names[c["caller_slot"]], rules.call_text(c["call"]), c["detail"],
+                    c["summary"], self.names[c["loser_slot"]]) for c in v["checks"])
+        elif mode == "jump":
+            v["summary"] = "跳开 · " + v["summary"]
         v["event"] = event
         entry = {
             "no": self.game["round_no"],
@@ -2492,6 +2508,7 @@ class MainWindow(QWidget):
             "final_call": dict(call),
             "opener_slot": r["opener_slot"],
             "dice": v["dice"],
+            "checks": v.get("checks"),
             "detail": v["detail"],
             "summary": v["summary"],
             "straights": v.get("straights", []),
@@ -2578,8 +2595,8 @@ class MainWindow(QWidget):
         self.refresh_all()
 
     def _apply_new_game(self, order=None):
-        previous = self.game["order"] if self.game["order_set"] else None
-        self.game = rules.new_game(order or previous, self.game.get("best_of", 0), self.my_slot)
+        self._order_seen = False
+        self.game = rules.new_game(order, self.game.get("best_of", 0), self.my_slot)
         self.round = rules.new_round(self.game)
         self.round["call_history"] = []
         self.round_id += 1
@@ -2611,20 +2628,34 @@ class MainWindow(QWidget):
         elif self.guest is not None:
             self.guest.send({"t": "call", "count": count, "face": face})
 
-    def open_dice(self):
-        if not self._can_act(self.my_slot) or not self.round["current_call"]:
+    def open_dice(self, mode="normal"):
+        if mode not in self._open_modes(self.my_slot):
             self._request_sync()
-            self.on_host_notice("当前还没轮到你开骰，已同步最新轮次")
             return
-        if not self._all_committed():
-            CenteredDialog.message(self, "还不能开", "要等本局在场所有人都摇完并提交，才能开骰。")
-            return
+        history = list(self.round["call_history"])
+        rid, step = self.round_id, len(history)
+        if mode == "double":
+            box = QMessageBox(self)
+            box.setWindowTitle("确认双开")
+            box.setTextFormat(Qt.PlainText)
+            box.setText("\n".join("%s 喊 %s" % (self.names[c["slot"]], rules.call_text(c))
+                                  for c in history[-2:]) + "\n两手分别计分，你最多会加 2 分。")
+            confirm = box.addButton("确认双开", QMessageBox.AcceptRole)
+            cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() != confirm:
+                return
+            if (self.round_id != rid or mode not in self._open_modes(self.my_slot)
+                    or self.round["call_history"] != history):
+                self.on_host_notice("叫法已变化，请重新选择")
+                return
         if self.host is not None:
-            self._begin_reveal(self.my_slot)
+            self._begin_reveal(self.my_slot, mode)
             self.send_sync()
             self.refresh_all()
         elif self.guest is not None:
-            self.guest.send({"t": "open"})
+            self.guest.send({"t": "open", "mode": mode, "round_id": rid, "step": step})
 
     def next_round(self):
         if (self.round["verify"] is None or self.game["phase"] == "done"
@@ -2682,9 +2713,12 @@ class MainWindow(QWidget):
             else:
                 label("%s · 下局由 %s 先喊" % (score_change(v, self.names), self.names[v["next_first"]]), "TurnBannerResult")
             if v:
-                label("%s 喊 %s，%s 开骰 · %s" % (
-                    self.names[v["caller_slot"]], rules.call_text(self.round["current_call"]),
-                    self.names[v["opener_slot"]], v["summary"]), "Outcome")
+                if v.get("checks"):
+                    label("%s 双开 · %s" % (self.names[v["opener_slot"]], score_change(v, self.names)), "Outcome")
+                else:
+                    label("%s 喊 %s，%s 开骰 · %s" % (
+                        self.names[v["caller_slot"]], rules.call_text(self.round["current_call"]),
+                        self.names[v["opener_slot"]], v["summary"]), "Outcome")
                 label(v["detail"])
                 for slot in self.game["order"]:
                     dice = v["dice"].get(str(slot))
@@ -2702,8 +2736,8 @@ class MainWindow(QWidget):
                     line.addWidget(strip)
                     unit = "胜" if self.game.get("best_of") else "分"
                     score = QLabel("%d → %d %s" % (v["scores_before"][str(slot)], v["scores_after"][str(slot)], unit))
-                    scored = v.get("winner_slot", v["loser_slot"])
-                    score.setObjectName("ScoreVal" if slot == scored else "Small")
+                    scored = v["scores_before"][str(slot)] != v["scores_after"][str(slot)]
+                    score.setObjectName("ScoreVal" if scored else "Small")
                     score.setMinimumWidth(76)
                     line.addWidget(score)
                     lay.addLayout(line)
@@ -2736,8 +2770,9 @@ class MainWindow(QWidget):
         if self.game["phase"] != "done":
             return
         if self.host is not None:
-            # 新的一把开局前，房主重新确认顺序
-            QTimer.singleShot(0, lambda: self.open_order_dialog(for_new_game=True))
+            self._apply_new_game()
+            self.send_sync()
+            self.refresh_all()
         elif self.guest is not None:
             self.guest.send({"t": "new_game"})
 
@@ -2770,13 +2805,7 @@ class MainWindow(QWidget):
         self.btn_leave.setVisible(is_guest)
         self.btn_create.setVisible(not is_host and not is_guest)
         self.btn_join.setVisible(not is_host and not is_guest)
-        self.btn_order.setVisible(is_host and not self.game["round_no"] and not self.round["current_call"] and self.game["phase"] in ("three", "series"))
         self.btn_scores.setVisible(is_host)
-        seq = " → ".join(self.names[s] for s in self.game.get("order", []))
-        self.btn_order.setText("顺序已定" if self.game.get("order_set") else "确认顺序")
-        self.btn_order.setToolTip("出牌顺序：" + (seq if seq else "未确认"))
-        self.btn_order.setEnabled(is_host and set(self.game["order"]) <= self.claimed and self.game["phase"] in ("three", "series")
-                                  and not self.game["round_no"] and not self.round["current_call"])
         self.btn_scores.setEnabled(is_host and self.game["order_set"] and self.game["phase"] != "done"
                                    and self.round["verify"] is None)
         if is_host or is_guest:
@@ -2820,6 +2849,8 @@ class MainWindow(QWidget):
         done = self.game["phase"] == "done"
         if done:
             self.table_label.setText("本把已结束 · 点「开始新的一把」再来")
+        elif not self.game["order_set"]:
+            self.table_label.setText("摇骰定顺序 · 大点先喊，同点随机排序")
         elif showing:
             self.table_label.setText("正在开骰 · 依次亮出每个人的点数")
         else:
@@ -2836,6 +2867,8 @@ class MainWindow(QWidget):
             else:
                 state = "wait"
             b.set_content(self.names[i], state, me=(i == self.my_slot))
+            if not self.game["order_set"] and i in self.game["order_rolls"]:
+                b.state.setText("%d 点" % self.game["order_rolls"][i])
 
     def update_flow(self):
         """轮次流程条：上一手 / 现在轮到 / 再下一位。"""
@@ -2854,7 +2887,7 @@ class MainWindow(QWidget):
             return
         if not self.game.get("order_set"):
             self.flow_prev.set_content("上一手", "—", "顺序还没定", "idle")
-            self.flow_now.set_content("现在", "等待房主确认顺序", "", "idle")
+            self.flow_now.set_content("现在", "每人摇骰一次", "大点先喊，同点随机", "idle")
             self.flow_next.set_content("下一位", "—", "", "idle")
             return
         if r["verify"] is not None:
@@ -2938,7 +2971,10 @@ class MainWindow(QWidget):
         phase = self.game["phase"]
         seq = " → ".join(self.names[s] for s in self.game.get("order", []))
         if not self.game.get("order_set"):
-            txt = "等待房主确认顺序后再开局"
+            rolls = self.game["order_rolls"]
+            txt = "大点先喊，同点随机 · " + "　".join(
+                "%s %s" % (self.names[s], "%d 点" % rolls[s] if s in rolls else "待摇")
+                for s in self.game["order"])
         elif phase == "series":
             txt = "顺序：%s · %s" % (seq, rules.series_label(self.game["best_of"]))
         elif phase == "three":
@@ -3076,13 +3112,19 @@ class MainWindow(QWidget):
 
         ready = self._all_committed()
         self.btn_call.setEnabled(can_act and ready and bool(choices))
-        self.btn_open.setEnabled(can_act and cur is not None and ready)
+        modes = self._open_modes(self.my_slot)
+        self.btn_open.setEnabled("normal" in modes)
+        self.btn_jump.setVisible("jump" in modes)
+        self.btn_double.setVisible("double" in modes)
+        if "jump" in modes:
+            self.btn_jump.setToolTip("跳过 %s，开 %s 的 %s" % (
+                self.names[self.cur_turn()], self.names[r["caller_slot"]], rules.call_text(cur)))
 
         # 醒目显示「轮到谁 + 下一个是谁」
         turn = self.cur_turn()
         nxt = rules.next_in_order(self.game, turn) if turn is not None else None
         nxt_name = self.names[nxt] if isinstance(nxt, int) and 0 <= nxt < 3 else None
-        banner, b_style = "等待房主确认顺序", "TurnBanner"
+        banner, b_style = "请每人摇骰一次定顺序", "TurnBanner"
         if self.game["phase"] == "done":
             banner = "本把结束 · " + outcome_text(self.game["outcome"], self.names)
             b_style = "TurnBannerResult"
@@ -3131,7 +3173,7 @@ class MainWindow(QWidget):
                 detail.append("%s 豹子计 6 个 %s" % (self.names[int(slot)], face))
             if cur:
                 detail.append("实际共 %d 个 %d" % (v["actual"], cur["face"]))
-            self.verify_label.setText("  ·  ".join(detail))
+            self.verify_label.setText(v["detail"] if v.get("checks") else "  ·  ".join(detail))
             restyle(self.verify_label, "Outcome")
         else:
             if self._reveal_warn:
@@ -3185,6 +3227,12 @@ class MainWindow(QWidget):
                     and not r["awaiting_reveal"]
                     and self.game["phase"] != "done"
                     and not my_committed)
+        if not self.game["order_set"]:
+            rolled = self.my_slot in self.game["order_rolls"]
+            self.roll_btn.setEnabled(self.is_online() and set(active) <= self.claimed and not rolled)
+            self.roll_btn.setText("已摇 %d 点 · 等待其他人" % self.game["order_rolls"][self.my_slot]
+                                  if rolled else "摇骰定顺序（空格）")
+            return
         self.roll_btn.setEnabled(can_roll)
         if self.dice_stage.phase == "idle":
             if self.game["phase"] == "done":
@@ -3222,7 +3270,9 @@ class MainWindow(QWidget):
             nm = self.names[loser] if isinstance(loser, int) and 0 <= loser < 3 else "?"
             tag = "淘汰" if e.get("event") == "eliminated" else ("结束" if e.get("event") == "game_over" else "")
             txt = "第 %d 局\n输 %s +1"
-            if e.get("winner_slot") is not None:
+            if e.get("checks"):
+                txt, nm = "第 %d 局\n%s", "双开"
+            elif e.get("winner_slot") is not None:
                 nm = self.names[e["winner_slot"]]
                 txt = "第 %d 局\n赢 %s"
             if tag:
@@ -3290,6 +3340,8 @@ class MainWindow(QWidget):
         self.render_history()
         self.render_streaks()
         self.update_online_bar()
+        if self.is_online() and self.my_slot in self.claimed:
+            self._show_order()
 
     def select_day(self, day_str):
         self.selected_day = day_str
@@ -3433,7 +3485,7 @@ class MainWindow(QWidget):
             no = e.get("no", "?")
             loser = e.get("loser_slot")
             nm = names[loser] if isinstance(loser, int) and 0 <= loser < 3 else "?"
-            b = QPushButton("第 %s 局\n输 %s" % (no, nm))
+            b = QPushButton("第 %s 局\n%s" % (no, "双开" if e.get("checks") else "输 " + nm))
             b.setObjectName("RoundBoxSel" if no == self.hist_round_no else "RoundBox")
             b.setFixedSize(76, 50)
             b.clicked.connect(lambda checked=False, ent=e, n=no, dd=day_str, ll=logs:
@@ -3605,6 +3657,32 @@ class MainWindow(QWidget):
 
 def run_selftest():
     from itertools import permutations
+    for best_of in (0, 3, 5):
+        g = rules.new_game(best_of=best_of, host_slot=2)
+        for slot in list(g["order"]):
+            assert not g["order_set"] and rules.roll_order(g, slot)
+            assert not rules.roll_order(g, slot)
+        rolls = g["order_rolls"]
+        assert g["order_set"] and g["turn_slot"] == g["order"][0]
+        assert [rolls[s] for s in g["order"]] == sorted(rolls.values(), reverse=True)
+
+    # 第二手喊 1 时，第一手仍按当时的万能规则判定。
+    first_call = dict(count=4, face=2, caller_slot=0, no_wild=False)
+    last_call = dict(count=3, face=1, caller_slot=1, no_wild=True)
+    g = rules.new_game([0, 1, 2])
+    dice = {0: [1, 2, 2, 3, 3], 1: [1, 4, 4, 5, 5], 2: [6]*5}
+    v, event = rules.settle_round(g, last_call, dice, 2, first_call)
+    assert [c["actual"] for c in v["checks"]] == [4, 2]
+    assert g["scores"] == {0: 0, 1: 1, 2: 1} and g["round_no"] == 1 and not event
+    g = rules.new_game([0, 1, 2])
+    g["scores"][2] = 4
+    v, event = rules.settle_round(g, last_call, {s: [1]*5 for s in range(3)}, 2, first_call)
+    assert event == "eliminated" and g["scores"][2] == 6 and g["turn_slot"] == 0
+    assert rules.set_scores(g, g["scores"])[0] and g["scores"][2] == 6
+    g = rules.new_game([0, 1, 2])
+    g["scores"].update({0: 4, 1: 4})
+    v, event = rules.settle_round(g, last_call, {s: [6]*5 for s in range(3)}, 2, first_call)
+    assert event == "game_over" and g["outcome"] == {"first_lose": 0, "second_lose": 1, "winner": 2}
     for order in permutations(rules.ALL_SLOTS):
         for i, loser in enumerate(order):
             first = order[(i + 1) % 3]
@@ -3668,7 +3746,7 @@ def run_selftest():
     assert (5, 5) in rules.normal_calls({"count": 5, "face": 4, "no_wild": True}, three)
     assert (5, 2) not in rules.normal_calls({"count": 5, "face": 4, "no_wild": True}, three)
 
-    # 第五版：房主定顺序 + 每局输家先喊 + 淘汰后顺序后一位先喊
+    # 第五版：按顺序轮转 + 每局输家先喊 + 淘汰后顺序后一位先喊
     g_order = rules.new_game([2, 0, 1])
     assert g_order["order"] == [2, 0, 1] and g_order["turn_slot"] == 2
     assert rules.set_order(g_order, [1, 2, 0]) and rules.normal_order([1, 1, 2]) is None
@@ -3874,6 +3952,36 @@ def run_uitest():
 
     w.host = _StubHost()
     w.claimed = {0, 1, 2}
+    w.my_slot = 0
+    w._apply_new_game()
+    w._roll_order(0)
+    for s in (1, 2):
+        w.handle_peer_event({"t": "order_roll", "round_id": w.round_id}, s)
+    w.refresh_all()
+    boxes = [b for b in w.findChildren(QMessageBox) if b.isVisible()]
+    assert len(boxes) == 1 and w.cur_turn() == w.game["order"][0]
+    boxes[0].accept()
+    w._apply_new_game([1, 2, 0])
+    w.my_dice, w.my_salt = [6]*5, "test"
+    w.round["commits"] = {s: rules.make_commit(s, [6]*5, "test") for s in range(3)}
+    w._apply_call(1, (4, 2))
+    w.update_online_bar()
+    assert w.btn_jump.isVisible() and not w.btn_double.isVisible()
+    assert w._open_modes(1) == () and w._open_modes(2) == ("normal",)
+    w._apply_call(2, (4, 3))
+    w.update_online_bar()
+    assert w.btn_double.isVisible() and not w.btn_jump.isVisible()
+    QTimer.singleShot(0, lambda: QApplication.activeModalWidget().defaultButton().click())
+    w.btn_double.click()
+    assert not w.round["awaiting_reveal"]
+    QTimer.singleShot(0, lambda: next(b for b in QApplication.activeModalWidget().buttons()
+                                     if b.text() == "确认双开").click())
+    w.btn_double.click()
+    for s in (1, 2):
+        w._accept_reveal(s, [6]*5, "test")
+    assert w.game["scores"] == {0: 0, 1: 1, 2: 1} and len(w.round_log[0]["checks"]) == 2
+    w._apply_new_game([0, 1, 2])
+    w.refresh_all()
     rules.set_order(w.game, [0, 1, 2])
     w.round = rules.new_round(w.game)
     w.round["call_history"] = []
